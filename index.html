@@ -84,6 +84,9 @@
         .spinner { display: inline-block; width: 20px; height: 20px; border: 3px solid var(--border); border-top-color: var(--accent); border-radius: 50%; animation: spin 0.8s linear infinite; }
         @keyframes spin { to { transform: rotate(360deg); } }
 
+        .source-select { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; cursor: pointer; max-width: 120px; }
+        .src-badge { position: absolute; bottom: 8px; right: 8px; z-index: 10; background: rgba(0,0,0,0.7); color: #fff; padding: 2px 6px; border-radius: 4px; font-size: 10px; pointer-events: none; }
+
         /* Gallery */
         .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--grid-min), 1fr)); gap: 16px; }
         .card { background: var(--card); border-radius: 8px; border: 1px solid var(--border); overflow: hidden; height: 320px; position: relative; transition: border-color 0.2s; }
@@ -97,7 +100,7 @@
         .fav-btn { position: absolute; bottom: 8px; left: 8px; width: 36px; height: 36px; background: rgba(0,0,0,0.7); border: none; border-radius: 50%; color: white; cursor: pointer; display: flex; align-items: center; justify-content: center; z-index: 10; transition: all 0.2s; }
         .fav-btn:hover { background: rgba(0,0,0,0.9); }
         .fav-btn.active { color: var(--fav); }
-        .video-indicator { position: absolute; top: 8px; right: 8px; background: rgba(0,0,0,0.7); padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: 500; color: white; pointer-events: none; }
+        .video-indicator { position: absolute; z-index: 20; transform: translateZ(0); top: 8px; right: 8px; background: rgba(0,0,0,0.7); padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: 500; color: white; pointer-events: none; }
 
         /* Modal */
         #modal { display: none; position: fixed; inset: 0; background: rgba(32,33,36,0.95); z-index: 3000; }
@@ -168,7 +171,7 @@
         }
         @media (max-width: 480px) {
             .header-brand { display: none; }
-            .header-icon-export, .header-icon-shortcut { display: none; }
+            .header-icon-shortcut { display: none; }
             .filter-chip span:not(.material-icons) { display: none; }
             .filter-chip { padding: 10px 12px; }
             .grid { grid-template-columns: repeat(2, 1fr); gap: 8px; }
@@ -203,12 +206,17 @@
             </div>
             <div class="autocomplete" id="autocomplete"></div>
         </div>
+        <select id="sourceSelect" class="source-select" title="取得元サイト"></select>
         <button class="icon-btn" id="favBtn" onclick="toggleFavMode()" title="お気に入り (F)">
             <span class="material-icons">favorite_border</span>
         </button>
         <button class="icon-btn header-icon-export" onclick="exportFavorites()" title="お気に入りをエクスポート">
             <span class="material-icons">file_download</span>
         </button>
+        <button class="icon-btn header-icon-import" onclick="document.getElementById('importFile').click()" title="お気に入りをインポート">
+            <span class="material-icons">file_upload</span>
+        </button>
+        <input type="file" id="importFile" accept="application/json,.json" style="display:none" onchange="importFavorites(this)">
         <button class="icon-btn header-icon-shortcut" onclick="toggleShortcutHelp()" title="ショートカット (?)">
             <span class="material-icons">keyboard</span>
         </button>
@@ -362,6 +370,132 @@
     // よく使うタグ（ピン留め表示用）
     const PINNED_TAGS = ['naruto', 'one_piece', 'hentai', '1girl', '2girls', 'solo', 'big_breasts'];
 
+
+    // ===== 取得元サイト設定 =====
+    // Gelbooru は API 認証が必須です。使う場合は例のように設定してください。
+    const GELBOORU_AUTH = ''; // 例: '&api_key=xxxx&user_id=12345'
+
+    const tq = tags => tags.map(encodeURIComponent).join('+');
+    const parseJson = async res => { const t = await res.text(); return t ? JSON.parse(t) : null; };
+    const countFromXml = async res => { const m = (await res.text()).match(/count="(\d+)"/); return m ? parseInt(m[1]) : null; };
+    const withRaw = (arr, raw) => { arr.rawLength = raw; return arr; };
+
+    // dapi 系（rule34 / safebooru）の autocomplete
+    const dapiSuggest = base => async q => {
+        const data = await parseJson(await fetchWithProxy(`${base}/autocomplete.php?q=${encodeURIComponent(q)}`));
+        return (data || []).map(i => ({ value: i.value, label: i.label }));
+    };
+
+    // Moebooru 系（yande.re / konachan）
+    const moebooru = (key, name, base) => ({
+        name,
+        ai: null,
+        sort: s => s === 'sort:score:desc' ? 'order:score' : '',
+        async suggest(q) {
+            const data = await parseJson(await fetchWithProxy(`${base}/tag.json?name_pattern=${encodeURIComponent(q)}&order=count&limit=10`));
+            return (data || []).map(i => ({ value: i.name, label: i.count }));
+        },
+        async count(t) {
+            return countFromXml(await fetchWithProxy(`${base}/post.xml?limit=1&tags=${tq(t)}`));
+        },
+        async search(t, page) {
+            const data = (await parseJson(await fetchWithProxy(`${base}/post.json?limit=40&page=${page + 1}&tags=${tq(t)}`))) || [];
+            return withRaw(data.filter(p => p.file_url).map(p => ({
+                id: p.id, src: key, file_url: p.file_url,
+                sample_url: p.sample_url || '', preview_url: p.preview_url || '', tags: p.tags || ''
+            })), data.length);
+        }
+    });
+
+    const SOURCES = {
+        rule34: {
+            name: 'Rule34',
+            ai: '-ai_generated',
+            sort: s => s,
+            suggest: dapiSuggest('https://api.rule34.xxx'),
+            async count(t) {
+                return countFromXml(await fetchWithProxy(`https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&limit=0&tags=${tq(t)}&user_id=${USER_ID}&api_key=${API_KEY}`));
+            },
+            async search(t, page) {
+                const data = (await parseJson(await fetchWithProxy(`https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=40&pid=${page}&tags=${tq(t)}&user_id=${USER_ID}&api_key=${API_KEY}`))) || [];
+                return withRaw(data.map(p => ({ ...p, src: 'rule34' })), data.length);
+            }
+        },
+        gelbooru: {
+            name: 'Gelbooru',
+            ai: '-ai-generated',
+            sort: s => s,
+            async suggest(q) {
+                const data = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=autocomplete2&term=${encodeURIComponent(q)}&type=tag_query&limit=10`));
+                return (data || []).map(i => ({ value: i.value, label: i.post_count ?? '' }));
+            },
+            async count(t) {
+                if (!GELBOORU_AUTH) return null;
+                const d = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1&limit=1&tags=${tq(t)}${GELBOORU_AUTH}`));
+                return d && d['@attributes'] ? parseInt(d['@attributes'].count) : null;
+            },
+            async search(t, page) {
+                if (!GELBOORU_AUTH) throw new Error('Gelbooru は API キーが必要です（GELBOORU_AUTH を設定してください）');
+                const d = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1&limit=40&pid=${page}&tags=${tq(t)}${GELBOORU_AUTH}`));
+                const data = (d && d.post) || [];
+                return withRaw(data.filter(p => p.file_url).map(p => ({
+                    id: p.id, src: 'gelbooru', file_url: p.file_url,
+                    sample_url: p.sample_url || '', preview_url: p.preview_url || '', tags: p.tags || ''
+                })), data.length);
+            }
+        },
+        danbooru: {
+            name: 'Danbooru',
+            ai: null, // 匿名はタグ2個までの制限があるためAI除外タグは付けない
+            sort: s => s === 'sort:score:desc' ? 'order:score' : s === 'sort:favcount:desc' ? 'order:favcount' : '',
+            async suggest(q) {
+                const data = await parseJson(await fetchWithProxy(`https://danbooru.donmai.us/autocomplete.json?search%5Bquery%5D=${encodeURIComponent(q)}&search%5Btype%5D=tag_query&limit=10`));
+                return (data || []).map(i => ({ value: i.value, label: i.post_count ?? '' }));
+            },
+            async count(t) {
+                const d = await parseJson(await fetchWithProxy(`https://danbooru.donmai.us/counts/posts.json?tags=${tq(t)}`));
+                return d && d.counts ? d.counts.posts : null;
+            },
+            async search(t, page) {
+                const data = (await parseJson(await fetchWithProxy(`https://danbooru.donmai.us/posts.json?limit=40&page=${page + 1}&tags=${tq(t)}`))) || [];
+                return withRaw(data.filter(p => p.file_url).map(p => ({
+                    id: p.id, src: 'danbooru', file_url: p.file_url,
+                    sample_url: p.large_file_url || '', preview_url: p.preview_file_url || '', tags: p.tag_string || ''
+                })), data.length);
+            }
+        },
+        yandere: moebooru('yandere', 'yande.re', 'https://yande.re'),
+        konachan: moebooru('konachan', 'Konachan', 'https://konachan.com'),
+        safebooru: {
+            name: 'Safebooru',
+            ai: null,
+            sort: s => s === 'sort:score:desc' ? 'sort:score' : '',
+            suggest: dapiSuggest('https://safebooru.org'),
+            async count(t) {
+                return countFromXml(await fetchWithProxy(`https://safebooru.org/index.php?page=dapi&s=post&q=index&limit=1&tags=${tq(t)}`));
+            },
+            async search(t, page) {
+                const data = (await parseJson(await fetchWithProxy(`https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1&limit=40&pid=${page}&tags=${tq(t)}`))) || [];
+                return withRaw(data.filter(p => p.image).map(p => {
+                    const base = p.image.replace(/\.[^.]+$/, '');
+                    const file = `https://safebooru.org/images/${p.directory}/${p.image}`;
+                    return {
+                        id: p.id, src: 'safebooru', file_url: file,
+                        sample_url: p.sample ? `https://safebooru.org/samples/${p.directory}/sample_${base}.jpg` : file,
+                        preview_url: `https://safebooru.org/thumbnails/${p.directory}/thumbnail_${base}.jpg`,
+                        tags: p.tags || ''
+                    };
+                }), data.length);
+            }
+        }
+    };
+
+    // お気に入りはサイトをまたぐとIDが衝突するので「サイト:ID」で判定（src無しの旧データはrule34扱い）
+    const favKey = p => (p.src || 'rule34') + ':' + p.id;
+    const isFav  = p => favorites.some(f => favKey(f) === favKey(p));
+
+    let currentSource = localStorage.getItem('rule34_source') || 'rule34';
+    if (!SOURCES[currentSource]) currentSource = 'rule34';
     let activeTags   = [];
     let currentPage  = 0;
     let currentSort  = '';
@@ -396,7 +530,8 @@
         if (currentPage > 0)   p.set('page', currentPage);
         if (currentSort)       p.set('sort', currentSort);
         if (!aiFilterEnabled)  p.set('ai', '0');
-        history.pushState({ activeTags, currentPage, currentSort, aiFilterEnabled }, '',
+        if (currentSource !== 'rule34') p.set('src', currentSource);
+        history.pushState({ activeTags, currentPage, currentSort, aiFilterEnabled, currentSource }, '',
             p.toString() ? `?${p}` : location.pathname);
     }
 
@@ -406,6 +541,8 @@
         currentPage  = parseInt(p.get('page') || '0');
         currentSort  = p.get('sort') || '';
         aiFilterEnabled = p.get('ai') !== '0';
+        if (SOURCES[p.get('src')]) currentSource = p.get('src');
+        document.getElementById('sourceSelect').value = currentSource;
         renderTags();
         document.getElementById('aiFilter').classList.toggle('active', aiFilterEnabled);
         if (currentSort) {
@@ -423,6 +560,8 @@
         currentPage = e.state.currentPage || 0;
         currentSort = e.state.currentSort || '';
         aiFilterEnabled = e.state.aiFilterEnabled !== false;
+        if (SOURCES[e.state.currentSource]) currentSource = e.state.currentSource;
+        document.getElementById('sourceSelect').value = currentSource;
         renderTags();
         performSearch(currentPage, false);
     });
@@ -484,6 +623,18 @@
     // ===== Init =====
     window.addEventListener('DOMContentLoaded', () => {
         setGridSize(localStorage.getItem('rule34_gridSize') || 'medium');
+        const sourceSelect = document.getElementById('sourceSelect');
+        Object.entries(SOURCES).forEach(([key, v]) => {
+            const o = document.createElement('option');
+            o.value = key; o.textContent = v.name;
+            sourceSelect.appendChild(o);
+        });
+        sourceSelect.value = currentSource;
+        sourceSelect.addEventListener('change', () => {
+            currentSource = sourceSelect.value;
+            localStorage.setItem('rule34_source', currentSource);
+            performSearch(0);
+        });
         loadStateFromURL();
         renderQuickTags();
         performSearch(currentPage, false);
@@ -496,15 +647,15 @@
             if (q.length < 2) { autocomplete.classList.remove('show'); return; }
             timeoutId = setTimeout(async () => {
                 try {
-                    const url = `https://api.rule34.xxx/autocomplete.php?q=${q}`;
-                    const res  = await fetchWithProxy(url);
-                    const data = await res.json();
+                    const data = await SOURCES[currentSource].suggest(q);
                     if (!data || !data.length) { autocomplete.classList.remove('show'); return; }
                     autocomplete.innerHTML = '';
                     data.slice(0, 8).forEach(item => {
                         const d = document.createElement('div');
                         d.className = 'autocomplete-item';
-                        d.innerHTML = `<span class="material-icons md-20" style="color:var(--text-secondary)">search</span><span class="autocomplete-text">${item.value}</span><span class="autocomplete-count">${item.label}</span>`;
+                        d.innerHTML = '<span class="material-icons md-20" style="color:var(--text-secondary)">search</span><span class="autocomplete-text"></span><span class="autocomplete-count"></span>';
+                        d.querySelector('.autocomplete-text').textContent = item.value;
+                        d.querySelector('.autocomplete-count').textContent = item.label;
                         d.onclick = () => { addTag(item.value); searchInput.value = ''; clearBtn.style.display = 'none'; autocomplete.classList.remove('show'); };
                         autocomplete.appendChild(d);
                     });
@@ -649,13 +800,9 @@
     }
 
     // ===== Search & Total Count =====
-    async function fetchTotalCount(queryStr) {
+    async function fetchTotalCount(tags) {
         try {
-            const url = `https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&limit=0&tags=${queryStr}&user_id=${USER_ID}&api_key=${API_KEY}`;
-            const res  = await fetchWithProxy(url);
-            const text = await res.text();
-            const m    = text.match(/count="(\d+)"/);
-            if (m) return parseInt(m[1]);
+            return await SOURCES[currentSource].count(tags);
         } catch(e) {
             console.error('Total count fetch error:', e);
         }
@@ -677,10 +824,11 @@
         status.innerHTML  = '<span class="spinner"></span> 読み込み中...';
         document.getElementById('pageInfo').textContent = '';
 
+        const src = SOURCES[currentSource];
         let q = [...activeTags];
-        if (aiFilterEnabled) q.push('-ai_generated');
-        if (currentSort)     q.push(currentSort);
-        const queryStr = q.join('+');
+        if (aiFilterEnabled && src.ai) q.push(src.ai);
+        const sortTag = currentSort ? src.sort(currentSort) : '';
+        if (sortTag) q.push(sortTag);
 
         // 表示されるタグを記録（統計用）
         recordTagView(activeTags);
@@ -688,7 +836,7 @@
         if (doUpdateURL) pushState();
 
         // 総ページ数を非同期で取得
-        fetchTotalCount(queryStr).then(count => {
+        fetchTotalCount(q).then(count => {
             if (count === null) return;
             totalCount = count;
             const tp = Math.ceil(count / 40);
@@ -697,13 +845,10 @@
             document.getElementById('nextBtn').disabled = currentPage >= tp - 1;
         });
 
-        const url = `https://api.rule34.xxx/index.php?page=dapi&s=post&q=index&json=1&limit=40&pid=${currentPage}&tags=${queryStr}&user_id=${USER_ID}&api_key=${API_KEY}`;
-
         try {
-            const res  = await fetchWithProxy(url);
-            const data = await res.json();
+            const data = await src.search(q, currentPage);
             currentGalleryData = data || [];
-            hasMoreResults = currentGalleryData.length >= 40;
+            hasMoreResults = (data.rawLength ?? currentGalleryData.length) >= 40;
             renderGallery();
             updatePagination();
             status.innerHTML = '';
@@ -712,7 +857,7 @@
             status.innerHTML = `
                 <div style="padding:20px; background:var(--card); border-radius:8px; text-align:center;">
                     <h3 style="color:var(--fav); margin-bottom:10px;">⚠️ APIに接続できません</h3>
-                    <p style="color:var(--text-secondary); margin-bottom:15px;">Rule34 APIへのアクセスが失敗しています。</p>
+                    <p style="color:var(--text-secondary); margin-bottom:15px;">${src.name} へのアクセスが失敗しています。<br><span style="font-size:12px">${String(e.message || '').replace(/</g,'&lt;')}</span></p>
                     <button onclick="location.reload()" style="padding:10px 20px; background:var(--accent); color:var(--bg); border:none; border-radius:6px; cursor:pointer; font-weight:600;">
                         🔄 ページをリロード
                     </button>
@@ -750,7 +895,7 @@
 
         currentGalleryData.forEach((post, index) => {
             const isVideo  = post.file_url && /\.(mp4|webm)$/i.test(post.file_url);
-            const isFaved  = favorites.some(f => f.id === post.id);
+            const isFaved  = isFav(post);
             const thumbUrl = post.sample_url || post.preview_url || post.file_url;
 
             const card = document.createElement('div');
@@ -764,13 +909,14 @@
             img.className = 'thumb-img';
             img.src     = thumbUrl;
             img.loading = 'lazy';
+            img.referrerPolicy = 'no-referrer';
             box.appendChild(img);
 
             if (isVideo) {
                 const badge = document.createElement('div');
                 badge.className = 'video-indicator';
                 badge.textContent = 'VIDEO';
-                box.appendChild(badge);
+                card.appendChild(badge); // media-boxの外(card直下)に置き、videoより常に前面に出す
 
                 if (!isTouch()) {
                     const vid = document.createElement('video');
@@ -779,6 +925,7 @@
                     vid.muted       = true;
                     vid.loop        = true;
                     vid.preload     = 'metadata';
+                    vid.referrerPolicy = 'no-referrer';
                     vid.playsInline = true;
                     vid.setAttribute('webkit-playsinline', '');
                     vid.style.backgroundColor = 'var(--bg)';
@@ -801,6 +948,12 @@
 
             card.appendChild(box);
             card.appendChild(favBtn);
+            if (isFavMode) { // お気に入り表示では取得元サイトを小さく表示
+                const sb = document.createElement('div');
+                sb.className = 'src-badge';
+                sb.textContent = (SOURCES[post.src || 'rule34'] || {}).name || post.src;
+                card.appendChild(sb);
+            }
             gallery.appendChild(card);
         });
     }
@@ -840,7 +993,7 @@
 
     // ===== Favorites =====
     function toggleFav(post, btn) {
-        const idx = favorites.findIndex(f => f.id === post.id);
+        const idx = favorites.findIndex(f => favKey(f) === favKey(post));
         if (idx > -1) {
             favorites.splice(idx, 1);
             btn.classList.remove('active');
@@ -883,6 +1036,36 @@
         showToast(`${favorites.length}件をエクスポートしました`);
     }
 
+    // 他の端末でエクスポートしたJSONを読み込み、IDで重複を除いてマージ
+    function importFavorites(input) {
+        const file = input.files && input.files[0];
+        input.value = '';
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = () => {
+            try {
+                const data = JSON.parse(reader.result);
+                const list = Array.isArray(data) ? data : data.favorites;
+                if (!Array.isArray(list)) throw new Error('形式が違います');
+                const ids = new Set(favorites.map(favKey));
+                let added = 0;
+                list.forEach(post => {
+                    if (post && post.id != null && !ids.has(favKey(post))) {
+                        favorites.push(post);
+                        ids.add(favKey(post));
+                        added++;
+                    }
+                });
+                localStorage.setItem('rule34_favs', JSON.stringify(favorites));
+                if (isFavMode) { currentGalleryData = favorites; renderGallery(); }
+                showToast(`${added}件を追加しました（重複${list.length - added}件はスキップ）`);
+            } catch (e) {
+                showToast('インポートに失敗しました: ' + e.message);
+            }
+        };
+        reader.readAsText(file);
+    }
+
     // ===== Modal =====
     function openModal(index) {
         if (!currentGalleryData[index]) return;
@@ -896,13 +1079,14 @@
         if (isVideo) {
             const vid = document.createElement('video');
             vid.src = post.file_url;
+            vid.referrerPolicy = 'no-referrer';
             vid.controls = true;
             vid.loop = true;
             vid.playsInline = true;
             modalBody.appendChild(vid);
             vid.play().catch(() => {});
         } else {
-            modalBody.innerHTML = `<img src="${post.file_url}" alt="">`;
+            modalBody.innerHTML = `<img src="${post.file_url}" alt="" referrerpolicy="no-referrer">`;
         }
 
         modal.classList.add('show');
@@ -954,7 +1138,7 @@
     function updateModalFavBtn() {
         if (currentModalIndex < 0) return;
         const post   = currentGalleryData[currentModalIndex];
-        const isFaved = favorites.some(f => f.id === post.id);
+        const isFaved = isFav(post);
         const btn    = document.getElementById('modal-fav-btn');
         btn.querySelector('.material-icons').textContent = isFaved ? 'favorite' : 'favorite_border';
         btn.style.color = isFaved ? 'var(--fav)' : '';
