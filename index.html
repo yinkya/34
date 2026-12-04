@@ -448,9 +448,13 @@
             name: 'Gelbooru',
             ai: '-ai-generated',
             sort: s => s,
+            // 公式ドキュメントのタグ一覧API(s=tag)を前方一致(name_pattern)で使う
             async suggest(q) {
-                const data = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=autocomplete2&term=${encodeURIComponent(q)}&type=tag_query&limit=10`));
-                return (data || []).map(i => ({ value: i.value, label: i.post_count ?? '' }));
+                if (!GELBOORU_AUTH) return [];
+                const pattern = encodeURIComponent(q.replace(/ /g, '_') + '%');
+                const d = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=dapi&s=tag&q=index&json=1&limit=10&orderby=count&order=DESC&name_pattern=${pattern}${GELBOORU_AUTH}`));
+                const dec = t => { const e = document.createElement('textarea'); e.innerHTML = t; return e.value; };
+                return ((d && d.tag) || []).map(i => ({ value: dec(i.name), label: i.count }));
             },
             async count(t) {
                 if (!GELBOORU_AUTH) return null;
