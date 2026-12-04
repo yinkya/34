@@ -368,26 +368,52 @@
     let currentProxyIndex = 0;
 
     // CORSプロキシでURLを取得（失敗時は次のプロキシを試す）
-    async function fetchWithProxy(url) {
-        for (let i = 0; i < CORS_PROXIES.length; i++) {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const lastCall = {};
+    // 同じ宿主への連続リクエストを間引く（レート制限対策）
+    async function throttleHost(url, ms) {
+        const host = new URL(url).host;
+        const wait = (lastCall[host] || 0) + ms - Date.now();
+        lastCall[host] = Date.now() + Math.max(wait, 0);
+        if (wait > 0) await sleep(wait);
+    }
+
+    // opts.direct: 先にブラウザから直接取得を試す（共有プロキシのIPが制限されている場合の回避）
+    async function fetchWithProxy(url, opts = {}) {
+        if (opts.direct) {
             try {
-                const proxyIdx = (currentProxyIndex + i) % CORS_PROXIES.length;
-                const proxyUrl = CORS_PROXIES[proxyIdx](url);
-                
-                const res = await fetch(proxyUrl, { 
-                    timeout: 15000,
-                    headers: { 'Accept': 'application/json' }
-                });
-                
-                if (res.ok || res.status === 200) {
-                    currentProxyIndex = proxyIdx;
-                    return res;
-                }
+                await throttleHost(url, 800);
+                const res = await fetch(url);
+                if (res.ok) return res;
+                console.log('直接取得に失敗:', res.status);
             } catch (e) {
-                console.log(`プロキシ ${i} 失敗:`, e.message);
+                console.log('直接取得に失敗(CORS等):', e.message);
             }
         }
-        throw new Error('すべてのプロキシが失敗しました');
+        let lastStatus = null;
+        for (let i = 0; i < CORS_PROXIES.length; i++) {
+            for (let attempt = 0; attempt < 2; attempt++) {
+                try {
+                    const proxyIdx = (currentProxyIndex + i) % CORS_PROXIES.length;
+                    const res = await fetch(CORS_PROXIES[proxyIdx](url), {
+                        headers: { 'Accept': 'application/json' }
+                    });
+                    if (res.ok) {
+                        currentProxyIndex = proxyIdx;
+                        return res;
+                    }
+                    lastStatus = res.status;
+                    if (res.status === 429 && attempt === 0) { await sleep(1500); continue; } // 混雑時は1回だけ待って再試行
+                    break;
+                } catch (e) {
+                    console.log(`プロキシ ${i} 失敗:`, e.message);
+                    break;
+                }
+            }
+        }
+        throw new Error(lastStatus === 429
+            ? 'アクセスが多すぎます(429)。少し待ってからもう一度お試しください'
+            : 'すべてのプロキシが失敗しました' + (lastStatus ? ` (HTTP ${lastStatus})` : ''));
     }
 
     // よく使うタグ（ピン留め表示用）
@@ -448,27 +474,26 @@
             name: 'Gelbooru',
             ai: '-ai-generated',
             sort: s => s,
+            countFromSearch: true, // 検索レスポンスの総件数を使い、別リクエストを省く
             // 公式ドキュメントのタグ一覧API(s=tag)を前方一致(name_pattern)で使う
             async suggest(q) {
                 if (!GELBOORU_AUTH) return [];
                 const pattern = encodeURIComponent(q.replace(/ /g, '_') + '%');
-                const d = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=dapi&s=tag&q=index&json=1&limit=10&orderby=count&order=DESC&name_pattern=${pattern}${GELBOORU_AUTH}`));
+                const d = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=dapi&s=tag&q=index&json=1&limit=10&orderby=count&order=DESC&name_pattern=${pattern}${GELBOORU_AUTH}`, { direct: true }));
                 const dec = t => { const e = document.createElement('textarea'); e.innerHTML = t; return e.value; };
                 return ((d && d.tag) || []).map(i => ({ value: dec(i.name), label: i.count }));
             },
-            async count(t) {
-                if (!GELBOORU_AUTH) return null;
-                const d = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1&limit=1&tags=${tq(t)}${GELBOORU_AUTH}`));
-                return d && d['@attributes'] ? parseInt(d['@attributes'].count) : null;
-            },
+            async count() { return null; },
             async search(t, page) {
                 if (!GELBOORU_AUTH) throw new Error('Gelbooru は API キーが必要です（GELBOORU_AUTH を設定してください）');
-                const d = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1&limit=40&pid=${page}&tags=${tq(t)}${GELBOORU_AUTH}`));
+                const d = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1&limit=40&pid=${page}&tags=${tq(t)}${GELBOORU_AUTH}`, { direct: true }));
                 const data = (d && d.post) || [];
-                return withRaw(data.filter(p => p.file_url).map(p => ({
+                const out = withRaw(data.filter(p => p.file_url).map(p => ({
                     id: p.id, src: 'gelbooru', file_url: p.file_url,
                     sample_url: p.sample_url || '', preview_url: p.preview_url || '', tags: p.tags || ''
                 })), data.length);
+                out.totalCount = d && d['@attributes'] ? parseInt(d['@attributes'].count) : null;
+                return out;
             }
         },
         danbooru: {
@@ -879,15 +904,17 @@
 
         if (doUpdateURL) pushState();
 
-        // 総ページ数を非同期で取得
-        fetchTotalCount(q).then(count => {
-            if (count === null) return;
+        // 総ページ数の表示
+        const applyCount = count => {
+            if (count === null || count === undefined || isNaN(count)) return;
             totalCount = count;
             const tp = Math.ceil(count / 40);
             document.getElementById('pageInfo').textContent = `/ ${tp.toLocaleString()}ページ (${count.toLocaleString()}件)`;
             renderPageButtons(tp);
             document.getElementById('nextBtn').disabled = currentPage >= tp - 1;
-        });
+        };
+        // 検索結果に件数が含まれるサイトは別リクエストを送らない
+        if (!src.countFromSearch) fetchTotalCount(q).then(applyCount);
 
         try {
             const data = await src.search(q, currentPage);
@@ -895,6 +922,7 @@
             hasMoreResults = (data.rawLength ?? currentGalleryData.length) >= 40;
             renderGallery();
             updatePagination();
+            if (src.countFromSearch) { totalCount = null; applyCount(data.totalCount); updatePagination(); }
             status.innerHTML = '';
             window.scrollTo(0, 0);
         } catch(e) {
