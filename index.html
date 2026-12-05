@@ -91,6 +91,11 @@
         .header-menu-popup.show { display: block; }
         .header-menu-popup button { display: flex; align-items: center; gap: 12px; width: 100%; white-space: nowrap; padding: 14px 16px; background: transparent; border: none; color: var(--text); font-size: 14px; cursor: pointer; text-align: left; }
         .header-menu-popup button:active { background: var(--hover); }
+        .count-badge { position: absolute; top: 2px; right: 0; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--accent); color: #202124; font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center; pointer-events: none; }
+        #favBtn { position: relative; }
+        .to-top { position: fixed; right: calc(16px + env(safe-area-inset-right)); bottom: calc(20px + env(safe-area-inset-bottom)); width: 44px; height: 44px; border-radius: 50%; border: 1px solid var(--border); background: var(--card); color: var(--text); box-shadow: 0 2px 8px rgba(0,0,0,0.5); display: none; align-items: center; justify-content: center; cursor: pointer; z-index: 900; }
+        .to-top.show { display: flex; }
+        .autocomplete-item.hist-clear { color: var(--text-secondary); font-size: 12px; justify-content: center; }
         .source-select { background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 13px; cursor: pointer; max-width: 120px; }
         .src-badge { position: absolute; bottom: 8px; right: 8px; z-index: 10; background: rgba(0,0,0,0.7); color: #fff; padding: 2px 6px; border-radius: 4px; font-size: 10px; pointer-events: none; }
 
@@ -186,7 +191,6 @@
         @media (max-width: 480px) {
             .header-brand { display: none; }
             .header-icon-shortcut { display: none; }
-            .filter-chip span:not(.material-icons) { display: none; }
             .filter-chip { padding: 10px 12px; }
             .grid { grid-template-columns: repeat(2, 1fr); gap: 8px; }
             .card { height: 220px; }
@@ -223,6 +227,7 @@
         <select id="sourceSelect" class="source-select" title="取得元サイト"></select>
         <button class="icon-btn" id="favBtn" onclick="toggleFavMode()" title="お気に入り (F)">
             <span class="material-icons">favorite_border</span>
+            <span class="count-badge" id="favCount" style="display:none"></span>
         </button>
         <button class="icon-btn header-icon-export" onclick="exportFavorites()" title="お気に入りをエクスポート">
             <span class="material-icons">file_download</span>
@@ -318,6 +323,9 @@
     <div class="shortcut-row"><span>このヘルプ</span><span><kbd>?</kbd></span></div>
 </div>
 
+<button class="to-top" id="toTop" title="先頭へ" aria-label="先頭へ" onclick="window.scrollTo({top:0,behavior:'smooth'})">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor"><path d="M7.41 15.41 12 10.83l4.59 4.58L18 14l-6-6-6 6z"/></svg>
+</button>
 <div id="toast"></div>
 
 <!-- Modal: 背景・コンテンツ・UI を完全分離 -->
@@ -421,9 +429,6 @@
 
 
     // ===== 取得元サイト設定 =====
-    // Gelbooru は API 認証が必須です。使う場合は例のように設定してください。
-    const GELBOORU_AUTH = '&api_key=81bd7fc4928323bcbfd9a4904770314e05f123acf161df2c2885df3f31912e97538e02d4872e2fadd27cf74498f6ff87098f6bf5f6fd3435c163cc80cb29fc4b&user_id=2107911';
-
     const tq = tags => tags.map(encodeURIComponent).join('+');
     const parseJson = async res => { const t = await res.text(); return t ? JSON.parse(t) : null; };
     const countFromXml = async res => { const m = (await res.text()).match(/count="(\d+)"/); return m ? parseInt(m[1]) : null; };
@@ -434,27 +439,6 @@
         const data = await parseJson(await fetchWithProxy(`${base}/autocomplete.php?q=${encodeURIComponent(q)}`));
         return (data || []).map(i => ({ value: i.value, label: i.label }));
     };
-
-    // Moebooru 系（yande.re / konachan）
-    const moebooru = (key, name, base) => ({
-        name,
-        ai: null,
-        sort: s => s === 'sort:score:desc' ? 'order:score' : '',
-        async suggest(q) {
-            const data = await parseJson(await fetchWithProxy(`${base}/tag.json?name_pattern=${encodeURIComponent(q)}&order=count&limit=10`));
-            return (data || []).map(i => ({ value: i.name, label: i.count }));
-        },
-        async count(t) {
-            return countFromXml(await fetchWithProxy(`${base}/post.xml?limit=1&tags=${tq(t)}`));
-        },
-        async search(t, page) {
-            const data = (await parseJson(await fetchWithProxy(`${base}/post.json?limit=40&page=${page + 1}&tags=${tq(t)}`))) || [];
-            return withRaw(data.filter(p => p.file_url).map(p => ({
-                id: p.id, src: key, file_url: p.file_url,
-                sample_url: p.sample_url || '', preview_url: p.preview_url || '', tags: p.tags || ''
-            })), data.length);
-        }
-    });
 
     const SOURCES = {
         rule34: {
@@ -470,71 +454,23 @@
                 return withRaw(data.map(p => ({ ...p, src: 'rule34' })), data.length);
             }
         },
-        gelbooru: {
-            name: 'Gelbooru',
-            ai: '-ai-generated',
-            sort: s => s,
-            countFromSearch: true, // 検索レスポンスの総件数を使い、別リクエストを省く
-            // 公式ドキュメントのタグ一覧API(s=tag)を前方一致(name_pattern)で使う
-            async suggest(q) {
-                if (!GELBOORU_AUTH) return [];
-                const pattern = encodeURIComponent(q.replace(/ /g, '_') + '%');
-                const d = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=dapi&s=tag&q=index&json=1&limit=10&orderby=count&order=DESC&name_pattern=${pattern}${GELBOORU_AUTH}`, { direct: true }));
-                const dec = t => { const e = document.createElement('textarea'); e.innerHTML = t; return e.value; };
-                return ((d && d.tag) || []).map(i => ({ value: dec(i.name), label: i.count }));
-            },
-            async count() { return null; },
-            async search(t, page) {
-                if (!GELBOORU_AUTH) throw new Error('Gelbooru は API キーが必要です（GELBOORU_AUTH を設定してください）');
-                const d = await parseJson(await fetchWithProxy(`https://gelbooru.com/index.php?page=dapi&s=post&q=index&json=1&limit=40&pid=${page}&tags=${tq(t)}${GELBOORU_AUTH}`, { direct: true }));
-                const data = (d && d.post) || [];
-                const out = withRaw(data.filter(p => p.file_url).map(p => ({
-                    id: p.id, src: 'gelbooru', file_url: p.file_url,
-                    sample_url: p.sample_url || '', preview_url: p.preview_url || '', tags: p.tags || ''
-                })), data.length);
-                out.totalCount = d && d['@attributes'] ? parseInt(d['@attributes'].count) : null;
-                return out;
-            }
-        },
-        danbooru: {
-            name: 'Danbooru',
-            ai: null, // 匿名はタグ2個までの制限があるためAI除外タグは付けない
-            sort: s => s === 'sort:score:desc' ? 'order:score' : s === 'sort:favcount:desc' ? 'order:favcount' : '',
-            async suggest(q) {
-                const data = await parseJson(await fetchWithProxy(`https://danbooru.donmai.us/autocomplete.json?search%5Bquery%5D=${encodeURIComponent(q)}&search%5Btype%5D=tag_query&limit=10`));
-                return (data || []).map(i => ({ value: i.value, label: i.post_count ?? '' }));
-            },
-            async count(t) {
-                const d = await parseJson(await fetchWithProxy(`https://danbooru.donmai.us/counts/posts.json?tags=${tq(t)}`));
-                return d && d.counts ? d.counts.posts : null;
-            },
-            async search(t, page) {
-                const data = (await parseJson(await fetchWithProxy(`https://danbooru.donmai.us/posts.json?limit=40&page=${page + 1}&tags=${tq(t)}`))) || [];
-                return withRaw(data.filter(p => p.file_url).map(p => ({
-                    id: p.id, src: 'danbooru', file_url: p.file_url,
-                    sample_url: p.large_file_url || '', preview_url: p.preview_file_url || '', tags: p.tag_string || ''
-                })), data.length);
-            }
-        },
-        yandere: moebooru('yandere', 'yande.re', 'https://yande.re'),
-        konachan: moebooru('konachan', 'Konachan', 'https://konachan.com'),
-        safebooru: {
-            name: 'Safebooru',
+        xbooru: {
+            name: 'Xbooru',
             ai: null,
             sort: s => s === 'sort:score:desc' ? 'sort:score' : '',
-            suggest: dapiSuggest('https://safebooru.org'),
+            suggest: dapiSuggest('https://xbooru.com'),
             async count(t) {
-                return countFromXml(await fetchWithProxy(`https://safebooru.org/index.php?page=dapi&s=post&q=index&limit=1&tags=${tq(t)}`));
+                return countFromXml(await fetchWithProxy(`https://xbooru.com/index.php?page=dapi&s=post&q=index&limit=1&tags=${tq(t)}`));
             },
             async search(t, page) {
-                const data = (await parseJson(await fetchWithProxy(`https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1&limit=40&pid=${page}&tags=${tq(t)}`))) || [];
+                const data = (await parseJson(await fetchWithProxy(`https://xbooru.com/index.php?page=dapi&s=post&q=index&json=1&limit=40&pid=${page}&tags=${tq(t)}`))) || [];
                 return withRaw(data.filter(p => p.image).map(p => {
                     const base = p.image.replace(/\.[^.]+$/, '');
-                    const file = `https://safebooru.org/images/${p.directory}/${p.image}`;
+                    const file = `https://img.xbooru.com/images/${p.directory}/${p.image}`;
                     return {
-                        id: p.id, src: 'safebooru', file_url: file,
-                        sample_url: p.sample ? `https://safebooru.org/samples/${p.directory}/sample_${base}.jpg` : file,
-                        preview_url: `https://safebooru.org/thumbnails/${p.directory}/thumbnail_${base}.jpg`,
+                        id: p.id, src: 'xbooru', file_url: file,
+                        sample_url: p.sample ? `https://img.xbooru.com/samples/${p.directory}/sample_${base}.jpg` : file,
+                        preview_url: `https://img.xbooru.com/thumbnails/${p.directory}/thumbnail_${base}.jpg`,
                         tags: p.tags || ''
                     };
                 }), data.length);
@@ -696,6 +632,7 @@
             clearBtn.style.display = searchInput.value.length > 0 ? 'inline-flex' : 'none';
             clearTimeout(timeoutId);
             const q = searchInput.value.trim();
+            if (q.length === 0) { showHistory(); return; }
             if (q.length < 2) { autocomplete.classList.remove('show'); return; }
             timeoutId = setTimeout(async () => {
                 try {
@@ -708,7 +645,7 @@
                         d.innerHTML = '<span class="material-icons md-20" style="color:var(--text-secondary)">search</span><span class="autocomplete-text"></span><span class="autocomplete-count"></span>';
                         d.querySelector('.autocomplete-text').textContent = item.value;
                         d.querySelector('.autocomplete-count').textContent = item.label;
-                        d.onclick = () => { addTag(item.value); searchInput.value = ''; clearBtn.style.display = 'none'; autocomplete.classList.remove('show'); };
+                        d.onclick = () => { rememberSearch(item.value); addTag(item.value); searchInput.value = ''; clearBtn.style.display = 'none'; autocomplete.classList.remove('show'); };
                         autocomplete.appendChild(d);
                     });
                     autocomplete.classList.add('show');
@@ -718,6 +655,7 @@
 
         searchInput.addEventListener('keydown', (e) => {
             if (e.key === 'Enter' && searchInput.value.trim()) {
+                rememberSearch(searchInput.value.trim());
                 addTag(searchInput.value.trim());
                 searchInput.value = '';
                 clearBtn.style.display = 'none';
@@ -795,6 +733,62 @@
             else if (dy > 100 && dy > Math.abs(dx) * 1.5) closeModal();
         }, { passive: true });
     });
+
+    // ===== 検索履歴 =====
+    const HIST_KEY = 'rule34_history';
+    function getHistory() { try { return JSON.parse(localStorage.getItem(HIST_KEY) || '[]'); } catch (e) { return []; } }
+    function rememberSearch(tag) {
+        if (!tag) return;
+        const h = getHistory().filter(t => t !== tag);
+        h.unshift(tag);
+        localStorage.setItem(HIST_KEY, JSON.stringify(h.slice(0, 12)));
+    }
+    function showHistory() {
+        if (searchInput.value.trim()) return;
+        const h = getHistory();
+        if (!h.length) { autocomplete.classList.remove('show'); return; }
+        autocomplete.innerHTML = '';
+        h.forEach(tag => {
+            const d = document.createElement('div');
+            d.className = 'autocomplete-item';
+            d.innerHTML = '<span class="material-icons md-20" style="color:var(--text-secondary)">history</span><span class="autocomplete-text"></span>';
+            d.querySelector('.autocomplete-text').textContent = tag;
+            d.onclick = () => { rememberSearch(tag); addTag(tag); autocomplete.classList.remove('show'); };
+            autocomplete.appendChild(d);
+        });
+        const c = document.createElement('div');
+        c.className = 'autocomplete-item hist-clear';
+        c.textContent = '履歴を消去';
+        c.onclick = () => { localStorage.removeItem(HIST_KEY); autocomplete.classList.remove('show'); };
+        autocomplete.appendChild(c);
+        autocomplete.classList.add('show');
+    }
+    searchInput.addEventListener('focus', showHistory);
+    document.addEventListener('click', e => { if (!e.target.closest('.header-search')) autocomplete.classList.remove('show'); });
+
+    // ===== お気に入り件数バッジ =====
+    function updateFavCount() {
+        const el = document.getElementById('favCount');
+        if (!el) return;
+        el.textContent = favorites.length > 99 ? '99+' : favorites.length;
+        el.style.display = favorites.length ? 'flex' : 'none';
+    }
+    updateFavCount();
+
+    // ===== 先頭へ戻るボタン =====
+    window.addEventListener('scroll', () => {
+        document.getElementById('toTop').classList.toggle('show', window.scrollY > 600);
+    }, { passive: true });
+
+    // ===== モーダルの前後画像を先読み =====
+    function preloadNeighbors(i) {
+        [i - 1, i + 1].forEach(j => {
+            const n = currentGalleryData[j];
+            if (n && n.file_url && !/\.(mp4|webm|mov)(\?|$)/i.test(n.file_url)) {
+                const im = new Image(); im.referrerPolicy = 'no-referrer'; im.src = n.file_url;
+            }
+        });
+    }
 
     // ===== ヘッダーのメニュー（スマホ） =====
     function toggleHeaderMenu(e) {
@@ -1076,6 +1070,7 @@
             showToast('お気に入りに追加しました');
         }
         localStorage.setItem('rule34_favs', JSON.stringify(favorites));
+        updateFavCount();
         if (isFavMode) { currentGalleryData = favorites; renderGallery(); }
     }
 
@@ -1129,6 +1124,7 @@
                     }
                 });
                 localStorage.setItem('rule34_favs', JSON.stringify(favorites));
+                updateFavCount();
                 if (isFavMode) { currentGalleryData = favorites; renderGallery(); }
                 showToast(`${added}件を追加しました（重複${list.length - added}件はスキップ）`);
             } catch (e) {
@@ -1142,6 +1138,7 @@
     function openModal(index) {
         if (!currentGalleryData[index]) return;
         currentModalIndex = index;
+        preloadNeighbors(index);
         const post    = currentGalleryData[index];
         const isVideo = post.file_url && /\.(mp4|webm)$/i.test(post.file_url);
 
